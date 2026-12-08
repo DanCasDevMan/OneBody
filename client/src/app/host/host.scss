@@ -1,0 +1,176 @@
+:host {
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+  display: block;
+  user-select: none;
+}
+
+canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.hud {
+  position: absolute;
+  color: #14213d;
+  text-shadow: 0 1px 0 rgb(255 255 255 / .6);
+}
+
+.top-left {
+  top: 1rem;
+  left: 1.2rem;
+  .timer { font-size: 2.6rem; font-weight: 900; font-variant-numeric: tabular-nums; line-height: 1; }
+  .sub { font-weight: 700; margin-top: .3rem; }
+}
+
+.top-right {
+  top: 1rem;
+  right: 1.2rem;
+  background: rgb(255 255 255 / .82);
+  border-radius: 14px;
+  padding: .6rem .9rem;
+  display: flex;
+  flex-direction: column;
+  gap: .25rem;
+  font-size: .95rem;
+  text-shadow: none;
+  .who { display: flex; gap: .45rem; align-items: center; }
+  .who.gone { opacity: .45; text-decoration: line-through; }
+  .parts { color: #44506e; }
+  .bench { color: #44506e; font-size: .85rem; margin-top: .2rem; }
+}
+
+.bottom-left {
+  bottom: 1.2rem;
+  left: 1.2rem;
+  display: flex;
+  gap: .5rem;
+}
+
+button.small { padding: .45rem .8rem; font-size: .85rem; background: rgb(255 255 255 / .7); color: #14213d; border: 0; }
+button.tiny { padding: .15rem .5rem; font-size: .8rem; }
+
+.progress {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 6px;
+  background: rgb(0 0 0 / .12);
+  div { height: 100%; background: var(--green); transition: width .2s linear; }
+}
+
+.countdown {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  font-size: min(28vh, 14rem);
+  font-weight: 900;
+  color: #fff;
+  -webkit-text-stroke: 6px #14213d;
+  paint-order: stroke fill;
+  pointer-events: none;
+  animation: pop .8s ease-out;
+}
+
+.banners {
+  position: absolute;
+  top: 22%;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: .5rem;
+  pointer-events: none;
+}
+
+.banner {
+  font-size: 2rem;
+  font-weight: 900;
+  padding: .3rem 1.2rem;
+  border-radius: 999px;
+  color: white;
+  animation: pop .35s ease-out;
+  box-shadow: 0 6px 18px rgb(0 0 0 / .2);
+  &.good { background: #2fb37a; }
+  &.bad { background: #f0506e; }
+  &.info { background: #4263eb; }
+}
+
+@keyframes pop {
+  from { transform: scale(.6); opacity: 0; }
+  to { transform: scale(1); opacity: 1; }
+}
+
+.overlay {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  background: rgb(20 33 61 / .55);
+  backdrop-filter: blur(3px);
+  padding: 1rem;
+}
+
+.panel {
+  background: var(--card);
+  border-radius: 24px;
+  padding: 1.6rem 2rem;
+  box-shadow: 0 20px 60px rgb(0 0 0 / .4);
+  max-width: 920px;
+  width: 100%;
+}
+
+.lobby {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 2rem;
+  @media (max-width: 720px) { grid-template-columns: 1fr; }
+}
+
+.join {
+  text-align: center;
+  h1 { font-size: 2.4rem; margin: 0; }
+  img { border-radius: 12px; margin: .8rem 0 .3rem; background: white; }
+  .url { color: var(--muted); font-size: .9rem; word-break: break-all; }
+  .code { font-size: 3.4rem; font-weight: 900; letter-spacing: .25em; color: var(--accent); line-height: 1.1; }
+  .warn { color: var(--accent); font-size: .85rem; margin: .4rem 0 0; max-width: 260px; }
+}
+
+.players {
+  h2 { margin: 0; }
+  .player {
+    display: flex;
+    gap: .6rem;
+    align-items: center;
+    background: var(--bg);
+    border-radius: 12px;
+    padding: .55rem .8rem;
+    font-weight: 700;
+    &.gone { opacity: .5; }
+  }
+  .grow { flex: 1; }
+  .small-print { font-size: .9rem; }
+  .balance { display: flex; gap: .4rem; align-items: center; flex-wrap: wrap; }
+  .chip {
+    padding: .35rem .8rem;
+    font-size: .9rem;
+    background: var(--bg);
+    color: var(--muted);
+    &.on { background: var(--accent); color: var(--accent-text); }
+  }
+  button.big { margin-top: auto; }
+}
+
+.results {
+  max-width: 520px;
+  .big-time { font-size: 4.5rem; font-weight: 900; color: var(--accent); line-height: 1; }
+  p { margin: 0; }
+  .center-row { justify-content: center; margin-top: .5rem; }
+}

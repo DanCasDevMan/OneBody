@@ -1,0 +1,5 @@
+bin/
+obj/
+*.user
+.vs/
+server/OneBody.Server/wwwroot/

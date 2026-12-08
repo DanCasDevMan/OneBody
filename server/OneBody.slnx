@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="OneBody.Server.Tests/OneBody.Server.Tests.csproj" />
+  <Project Path="OneBody.Server/OneBody.Server.csproj" />
+</Solution>
