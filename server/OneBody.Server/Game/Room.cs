@@ -10,10 +10,16 @@ public sealed class Player
     public required string Color { get; init; }
     public string? ConnectionId { get; set; }
     public string[] Parts { get; set; } = [];
+    /// <summary>Which creature this player controls: 0, or 1 in versus.</summary>
+    public int Team { get; set; }
     public bool Connected => ConnectionId is not null;
 }
 
-public sealed record RunResult(double TimeSeconds, int Faceplants, bool GrabbedFlag);
+/// <summary>How a run ended. Winner is the team that won a versus round, or -1 for a co-op run.</summary>
+public sealed record RunResult(string Level, double TimeSeconds, int Faceplants, bool GrabbedFlag, int Winner)
+{
+    public bool IsCoop => Winner < 0;
+}
 
 /// <summary>
 /// One shared screen (the host) and the phones that control the creature on it.
@@ -29,6 +35,7 @@ public sealed class Room(string code, string hostToken, TimeProvider clock)
         ["#ff6b6b", "#4dabf7", "#ffd43b", "#51cf66", "#cc5de8", "#ff922b", "#22b8cf", "#f06595", "#94d82d", "#845ef7", "#fab005", "#20c997"];
 
     private readonly List<Player> _players = [];
+    private readonly Dictionary<string, RunResult> _bests = [];
     private readonly Random _random = new();
 
     public string Code { get; } = code;
@@ -36,8 +43,11 @@ public sealed class Room(string code, string hostToken, TimeProvider clock)
     public string? HostConnectionId { get; set; }
     public Phase Phase { get; private set; } = Phase.Lobby;
     public int Round { get; private set; }
+    /// <summary>1 for co-op (one creature), 2 for versus (two creatures).</summary>
+    public int Teams { get; private set; } = 1;
     public RunResult? LastResult { get; private set; }
-    public RunResult? BestResult { get; private set; }
+    /// <summary>The fastest co-op run of each level.</summary>
+    public IReadOnlyCollection<RunResult> Bests => _bests.Values;
     public DateTimeOffset LastActivity { get; private set; } = clock.GetUtcNow();
     public IReadOnlyList<Player> Players => _players;
 
@@ -85,17 +95,35 @@ public sealed class Room(string code, string hostToken, TimeProvider clock)
     public Player? ByConnection(string connectionId) =>
         _players.FirstOrDefault(p => p.ConnectionId == connectionId);
 
-    /// <summary>Hands out body parts and starts a run. Each start reshuffles who controls what.</summary>
-    public void Start()
+    /// <summary>
+    /// Hands out body parts and starts a run. Each start reshuffles who controls what.
+    /// With two teams, players are dealt alternately onto two creatures.
+    /// </summary>
+    public void Start(int teams = 1)
     {
+        if (teams is not (1 or 2)) throw new GameRuleException("Pick co-op or versus.");
         var active = _players.Where(p => p.Connected).ToList();
         if (active.Count == 0) throw new GameRuleException("Someone needs to join on their phone first.");
+        if (teams == 2 && active.Count < 2) throw new GameRuleException("Versus needs at least two phones.");
 
-        foreach (var p in _players) p.Parts = [];
-        var chosen = active.OrderBy(_ => _random.Next()).Take(Parts.MaxControllers).ToList();
-        var split = Parts.Split(chosen.Count);
-        for (var i = 0; i < chosen.Count; i++) chosen[i].Parts = split[i];
+        foreach (var p in _players)
+        {
+            p.Parts = [];
+            p.Team = 0;
+        }
+        var shuffled = active.OrderBy(_ => _random.Next()).ToList();
+        for (var team = 0; team < teams; team++)
+        {
+            var members = shuffled.Where((_, i) => i % teams == team).Take(Parts.MaxControllers).ToList();
+            var split = Parts.Split(members.Count);
+            for (var i = 0; i < members.Count; i++)
+            {
+                members[i].Parts = split[i];
+                members[i].Team = team;
+            }
+        }
 
+        Teams = teams;
         Phase = Phase.Playing;
         Round++;
         LastResult = null;
@@ -106,7 +134,8 @@ public sealed class Room(string code, string hostToken, TimeProvider clock)
     {
         if (Phase != Phase.Playing) return;
         LastResult = result;
-        if (BestResult is null || result.TimeSeconds < BestResult.TimeSeconds) BestResult = result;
+        if (result.IsCoop && (!_bests.TryGetValue(result.Level, out var best) || result.TimeSeconds < best.TimeSeconds))
+            _bests[result.Level] = result;
         Phase = Phase.Finished;
         Touch();
     }
@@ -114,7 +143,11 @@ public sealed class Room(string code, string hostToken, TimeProvider clock)
     public void BackToLobby()
     {
         Phase = Phase.Lobby;
-        foreach (var p in _players) p.Parts = [];
+        foreach (var p in _players)
+        {
+            p.Parts = [];
+            p.Team = 0;
+        }
         Touch();
     }
 

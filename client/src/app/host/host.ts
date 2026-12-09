@@ -8,51 +8,78 @@ import {
   inject,
   input,
   signal,
+  untracked,
   viewChild,
 } from '@angular/core';
 import { Router } from '@angular/router';
 import QRCode from 'qrcode';
 import { HubService } from '../game/hub.service';
-import { HapticKind, PART_INFO, PartId, PlayerView } from '../game/models';
-import { Owner, Renderer } from '../sim/renderer';
+import { HapticKind, PART_INFO, PartId, PlayerView, TEAM_INFO } from '../game/models';
+import { LEVELS, Level, Mode, levelById } from '../sim/level';
+import { Owners, Renderer } from '../sim/renderer';
 import { BALANCE, BalanceLevel, Sim, SimEvent, TUNING, setBalance } from '../sim/sim';
 
 const BALANCE_KEY = 'onebody.balance';
+const LEVEL_KEY = 'onebody.level';
+const PLAYSTYLE_KEY = 'onebody.playstyle';
+
+type Playstyle = 'coop' | 'versus';
 
 interface Banner {
   id: number;
   text: string;
-  tone: 'good' | 'bad' | 'info';
+  tone: 'good' | 'bad' | 'info' | 'red' | 'blue';
 }
 
-/** The shared screen: runs the physics, draws the creature, and shows the lobby and results. */
+/** The shared screen: runs the physics, draws the creatures, and shows the lobby and results. */
 @Component({
   selector: 'app-host',
   template: `
     <canvas #canvas></canvas>
 
     @if (state(); as s) {
-      <!-- HUD while playing -->
       @if (s.phase !== 'lobby') {
         <div class="hud top-left">
-          <div class="timer">{{ clock() }}</div>
-          <div class="sub">💥 {{ faceplants() }} faceplant{{ faceplants() === 1 ? '' : 's' }}</div>
+          @if (simMode() === 'sumo') {
+            <div class="score">
+              <span [style.color]="teams[0].color">{{ scores()[0] }}</span>
+              <small>–</small>
+              <span [style.color]="teams[1].color">{{ scores()[1] }}</span>
+            </div>
+            <div class="sub">First to {{ level().arena?.pointsToWin }} · {{ clock() }}</div>
+          } @else {
+            <div class="timer">{{ clock() }}</div>
+            <div class="sub">{{ level().name }} · 💥 {{ faceplants() }}</div>
+          }
         </div>
         <div class="hud top-right legend">
-          @for (p of controllers(); track p.id) {
-            <div class="who" [class.gone]="!p.connected">
-              <span class="swatch" [style.background]="p.color"></span>
-              <b>{{ p.name }}</b>
-              <span class="parts">{{ partsLabel(p) }}</span>
-            </div>
+          @for (team of activeTeams(); track team) {
+            @if (s.teams > 1) {
+              <div class="team-name" [style.color]="teams[team].color">Team {{ teams[team].name }}</div>
+            }
+            @for (p of controllersOf(team); track p.id) {
+              <div class="who" [class.gone]="!p.connected">
+                <span class="swatch" [style.background]="p.color"></span>
+                <b>{{ p.name }}</b>
+                <span class="parts">{{ partsLabel(p) }}</span>
+              </div>
+            }
           }
           @if (bench().length) {
             <div class="bench">Bench: {{ benchNames() }}</div>
           }
         </div>
-        <div class="progress"><div [style.width.%]="progress() * 100"></div></div>
+        @if (simMode() !== 'sumo') {
+          <div class="progress">
+            @for (p of progress(); track $index) {
+              <div class="bar">
+                <div [style.width.%]="p * 100" [style.background]="s.teams > 1 ? teams[$index].color : null"></div>
+              </div>
+            }
+          </div>
+        }
         <div class="hud bottom-left">
-          <button class="ghost small" (click)="respawn()">↺ Back to checkpoint</button>
+          <button class="ghost small" (click)="respawnAll()">↺ Back to checkpoint</button>
           <button class="ghost small" (click)="hub.hostBackToLobby()">Lobby</button>
         </div>
       }
@@ -75,7 +102,7 @@ interface Banner {
               <h1>One Body</h1>
               <p class="muted">Join on your phone</p>
               @if (qr()) {
-                <img [src]="qr()" alt="QR code to join" width="220" height="220" />
+                <img [src]="qr()" alt="QR code to join" width="200" height="200" />
               }
               <div class="url">{{ joinHost() }}</div>
               <div class="code">{{ s.code }}</div>
@@ -83,37 +110,57 @@ interface Banner {
                 <p class="warn">{{ lanWarning() }}</p>
               }
             </div>
-            <div class="players stack">
-              <h2>Players ({{ s.players.length }})</h2>
-              @for (p of s.players; track p.id) {
-                <div class="player" [class.gone]="!p.connected">
-                  <span class="swatch" [style.background]="p.color"></span>
-                  <span class="grow">{{ p.name }}</span>
-                  @if (!p.connected) {
-                    <span class="muted">offline</span>
-                  }
-                  <button class="ghost tiny" (click)="hub.hostKick(p.id)" title="Remove">✕</button>
+            <div class="setup stack">
+              <div class="row-between">
+                <h2>Players ({{ s.players.length }})</h2>
+                <div class="toggle">
+                  <button class="chip" [class.on]="playstyle() === 'coop'" (click)="choosePlaystyle('coop')">
+                    🤝 Together
+                  </button>
+                  <button class="chip" [class.on]="playstyle() === 'versus'" (click)="choosePlaystyle('versus')">
+                    ⚔️ Versus
+                  </button>
                 </div>
-              } @empty {
-                <p class="muted">Waiting for phones…</p>
-              }
-              <p class="muted small-print">
-                {{ splitHint() }}
-              </p>
-              <div class="balance">
-                <span class="muted">Body:</span>
-                @for (level of balanceLevels; track level) {
-                  <button
-                    class="chip"
-                    [class.on]="balance() === level"
-                    (click)="chooseBalance(level)"
-                  >
-                    {{ balanceLabel(level) }}
+              </div>
+              <div class="players">
+                @for (p of s.players; track p.id) {
+                  <div class="player" [class.gone]="!p.connected">
+                    <span class="swatch" [style.background]="p.color"></span>
+                    <span class="grow">{{ p.name }}</span>
+                    @if (!p.connected) {
+                      <span class="muted">offline</span>
+                    }
+                    <button class="ghost tiny" (click)="hub.hostKick(p.id)" title="Remove">✕</button>
+                  </div>
+                } @empty {
+                  <p class="muted">Waiting for phones…</p>
+                }
+              </div>
+              <p class="muted small-print">{{ splitHint() }}</p>
+
+              <h2>Level</h2>
+              <div class="levels">
+                @for (l of levelChoices(); track l.id) {
+                  <button class="level" [class.on]="level().id === l.id" (click)="chooseLevel(l)">
+                    <b>{{ l.name }}</b>
+                    <small>{{ l.blurb }}</small>
+                    @if (bestFor(l.name); as best) {
+                      <small class="best">Best: {{ format(best) }}</small>
+                    }
                   </button>
                 }
               </div>
-              <button class="big" [disabled]="connectedCount() === 0" (click)="hub.hostStart()">
-                Start
+
+              <div class="balance">
+                <span class="muted">Body:</span>
+                @for (b of balanceLevels; track b) {
+                  <button class="chip" [class.on]="balance() === b" (click)="chooseBalance(b)">
+                    {{ balanceLabel(b) }}
+                  </button>
+                }
+              </div>
+              <button class="big" [disabled]="!canStart()" (click)="start()">
+                {{ startLabel() }}
               </button>
             </div>
           </div>
@@ -124,19 +171,24 @@ interface Banner {
       @if (s.phase === 'finished' && s.lastResult; as r) {
         <div class="overlay">
           <div class="panel results stack center">
-            <h1>🏁 You made it!</h1>
-            <div class="big-time">{{ format(r.timeSeconds) }}</div>
-            <p>
-              💥 {{ r.faceplants }} faceplant{{ r.faceplants === 1 ? '' : 's' }}
-              @if (r.grabbedFlag) {
-                · 🚩 grabbed the flag
+            @if (r.winner >= 0) {
+              <h1 [style.color]="teams[r.winner].color">🏆 Team {{ teams[r.winner].name }} wins!</h1>
+              <p>{{ r.level }} · {{ format(r.timeSeconds) }}</p>
+            } @else {
+              <h1>🏁 You made it!</h1>
+              <div class="big-time">{{ format(r.timeSeconds) }}</div>
+              <p>
+                {{ r.level }} · 💥 {{ r.faceplants }} faceplant{{ r.faceplants === 1 ? '' : 's' }}
+                @if (r.grabbedFlag) {
+                  · 🚩 grabbed the flag
+                }
+              </p>
+              @if (bestFor(r.level); as best) {
+                <p class="muted">Room best on this level: {{ format(best) }}</p>
               }
-            </p>
-            @if (s.bestResult; as best) {
-              <p class="muted">Room best: {{ format(best.timeSeconds) }}</p>
             }
             <div class="row center-row">
-              <button class="big" (click)="hub.hostStart()">Again, new roles</button>
+              <button class="big" (click)="start()">Again, new roles</button>
               <button class="ghost big" (click)="hub.hostBackToLobby()">Lobby</button>
             </div>
           </div>
@@ -155,40 +207,63 @@ export class Host implements AfterViewInit, OnDestroy {
   private readonly router = inject(Router);
   private readonly canvas = viewChild.required<ElementRef<HTMLCanvasElement>>('canvas');
 
+  protected readonly teams = TEAM_INFO;
   protected readonly state = this.hub.state;
   protected readonly qr = signal<string | null>(null);
   protected readonly joinHost = signal('');
   protected readonly lanWarning = signal<string | null>(null);
   protected readonly countdown = signal<string | null>(null);
   protected readonly banners = signal<Banner[]>([]);
-  protected readonly clock = signal('0.0');
+  protected readonly clock = signal('0.0s');
   protected readonly faceplants = signal(0);
-  protected readonly progress = signal(0);
-
-  protected readonly controllers = computed(() => this.state()?.players.filter((p) => p.parts.length) ?? []);
-  protected readonly bench = computed(() => this.state()?.players.filter((p) => !p.parts.length && p.connected) ?? []);
-  protected readonly benchNames = computed(() => this.bench().map((p) => p.name).join(', '));
-  protected readonly connectedCount = computed(() => this.state()?.players.filter((p) => p.connected).length ?? 0);
-  protected readonly splitHint = computed(() => {
-    const n = Math.min(this.connectedCount(), 5);
-    const extra = this.connectedCount() - n;
-    const base = [
-      'Up to 5 people control the body. Roles are shuffled every round.',
-      'Solo: you get both legs.',
-      'Two players: one side of the body each.',
-      'Three players: a leg each, and someone gets both arms.',
-      'Four players: one limb each.',
-      'Five players: a limb each, plus the core that keeps it upright.',
-    ][n];
-    return extra > 0 ? `${base} ${extra} on the bench; they swap in next round.` : base;
-  });
+  protected readonly progress = signal<number[]>([0]);
+  protected readonly scores = signal([0, 0]);
 
   protected readonly balanceLevels = Object.keys(BALANCE) as BalanceLevel[];
   protected readonly balance = signal<BalanceLevel>(readBalance());
+  protected readonly playstyle = signal<Playstyle>(read(PLAYSTYLE_KEY) === 'versus' ? 'versus' : 'coop');
+  protected readonly level = signal<Level>(levelById(read(LEVEL_KEY) ?? ''));
 
-  private readonly sim = new Sim();
+  /** How the sim runs the chosen level: co-op, a race, or sumo. */
+  protected readonly simMode = computed<Mode>(() => modeFor(this.level(), this.playstyle()));
+
+  protected readonly levelChoices = computed(() =>
+    LEVELS.filter((l) =>
+      this.playstyle() === 'coop' ? l.modes.includes('coop') : l.modes.includes('race') || l.modes.includes('sumo'),
+    ),
+  );
+  protected readonly activeTeams = computed(() => ((this.state()?.teams ?? 1) > 1 ? [0, 1] : [0]));
+  protected readonly bench = computed(() => this.state()?.players.filter((p) => !p.parts.length && p.connected) ?? []);
+  protected readonly benchNames = computed(() => this.bench().map((p) => p.name).join(', '));
+  protected readonly connectedCount = computed(() => this.state()?.players.filter((p) => p.connected).length ?? 0);
+  protected readonly canStart = computed(() => this.connectedCount() >= (this.playstyle() === 'versus' ? 2 : 1));
+  protected readonly startLabel = computed(() => {
+    if (this.playstyle() === 'versus' && this.connectedCount() < 2) return 'Versus needs 2+ phones';
+    return this.playstyle() === 'versus' ? 'Start versus' : 'Start';
+  });
+  protected readonly splitHint = computed(() => {
+    const n = this.connectedCount();
+    if (this.playstyle() === 'versus') {
+      if (n < 2) return 'Two teams, two creatures. Needs at least two phones.';
+      const per = Math.min(5, Math.ceil(n / 2));
+      return `Two teams of about ${Math.floor(n / 2)}–${per}. Each team runs its own creature; teams are shuffled every round.`;
+    }
+    const controllers = Math.min(n, 5);
+    const base = [
+      'Up to 5 people control the body. Roles are shuffled every round.',
+      'Solo: you get all four limbs, on four pads.',
+      'Two players: one side of the body each (a leg and an arm).',
+      'Three players: a leg each, and someone gets both arms.',
+      'Four players: one limb each.',
+      'Five players: a limb each, plus the core that keeps it upright.',
+    ][controllers];
+    return n > 5 ? `${base} ${n - 5} on the bench; they swap in next round.` : base;
+  });
+
+  private readonly sim = new Sim(this.level(), this.simMode());
   private renderer!: Renderer;
-  private owners: Partial<Record<PartId, Owner & { id: string }>> = {};
+  private owners: Owners = [{}, {}];
+  private ownerIds = new Map<string, number>();
   private frame = 0;
   private last = 0;
   private round = 0;
@@ -196,26 +271,45 @@ export class Host implements AfterViewInit, OnDestroy {
   private timers: ReturnType<typeof setTimeout>[] = [];
 
   constructor() {
-    this.hub.onInput = (e) => this.sim.setInput(e.part, e.x, e.y, e.grip);
+    this.hub.onInput = (e) => {
+      const team = this.ownerIds.get(e.playerId);
+      if (team !== undefined) this.sim.setInput(team, e.part, e.x, e.y, e.grip);
+    };
     this.sim.onEvent = (e) => this.onSimEvent(e);
     // For poking at the physics from the browser console.
-    Object.assign(window, { oneBody: this.sim, oneBodyTuning: TUNING });
+    Object.assign(window, { oneBody: this.sim, oneBodyTuning: TUNING, oneBodyLevels: LEVELS });
+
+    // The lobby shows the chosen level behind it.
+    effect(() => {
+      const level = this.level();
+      const mode = this.simMode();
+      if (untracked(() => this.state()?.phase) === 'playing') return;
+      this.sim.load(level, mode);
+      this.applyOwners();
+      if (this.renderer) this.renderer.snapCamera(this.sim);
+    });
 
     // Who controls what, and new rounds.
     effect(() => {
       const s = this.state();
       if (!s) return;
-      this.owners = {};
+      this.owners = [{}, {}];
+      this.ownerIds.clear();
       for (const p of s.players) {
-        if (!p.connected) continue;
-        for (const part of p.parts) this.owners[part] = { id: p.id, name: p.name, color: p.color };
+        if (!p.connected || !p.parts.length) continue;
+        this.ownerIds.set(p.id, p.team);
+        for (const part of p.parts) this.owners[p.team][part] = { name: p.name, color: p.color };
       }
-      this.sim.setOwned(new Set(Object.keys(this.owners) as PartId[]));
-      if (s.phase === 'playing' && s.round !== this.round) this.beginRun(s.round);
-      if (s.phase === 'lobby') {
-        this.round = 0;
-        this.countdown.set(null);
-      }
+      untracked(() => {
+        if (s.phase === 'playing' && s.round !== this.round) this.beginRun(s.round, s.teams);
+        this.applyOwners();
+        if (s.phase === 'lobby' && this.round !== 0) {
+          this.round = 0;
+          this.countdown.set(null);
+          this.sim.load(this.level(), this.simMode());
+          this.applyOwners();
+        }
+      });
     });
 
     // The join link and its QR code.
@@ -246,22 +340,41 @@ export class Host implements AfterViewInit, OnDestroy {
     this.hub.onInput = null;
   }
 
-  protected respawn() {
-    this.sim.respawn();
+  protected start() {
+    void this.hub.hostStart(this.playstyle() === 'versus' ? 2 : 1).catch(() => undefined);
+  }
+
+  protected respawnAll() {
+    for (const c of this.sim.creatures) this.sim.respawn(c);
+  }
+
+  protected controllersOf(team: number) {
+    return this.state()?.players.filter((p) => p.parts.length && p.team === team) ?? [];
+  }
+
+  protected choosePlaystyle(style: Playstyle) {
+    this.playstyle.set(style);
+    save(PLAYSTYLE_KEY, style);
+    if (!this.levelChoices().includes(this.level())) this.chooseLevel(this.levelChoices()[0]);
+  }
+
+  protected chooseLevel(level: Level) {
+    this.level.set(level);
+    save(LEVEL_KEY, level.id);
   }
 
   protected chooseBalance(level: BalanceLevel) {
     this.balance.set(level);
     setBalance(level);
-    try {
-      localStorage.setItem(BALANCE_KEY, level);
-    } catch {
-      // Private mode: the choice just isn't remembered.
-    }
+    save(BALANCE_KEY, level);
   }
 
   protected balanceLabel(level: BalanceLevel) {
     return BALANCE[level].label;
+  }
+
+  protected bestFor(levelName: string) {
+    return this.state()?.bests.find((b) => b.level === levelName)?.timeSeconds ?? null;
   }
 
   protected partsLabel(p: PlayerView) {
@@ -274,6 +387,10 @@ export class Host implements AfterViewInit, OnDestroy {
     return m ? `${m}:${s.toFixed(1).padStart(4, '0')}` : `${s.toFixed(1)}s`;
   }
 
+  private applyOwners() {
+    for (const c of this.sim.creatures) this.sim.setOwned(c.team, new Set(Object.keys(this.owners[c.team] ?? {}) as PartId[]));
+  }
+
   private loop = (now: number) => {
     const dt = Math.min(0.1, (now - (this.last || now)) / 1000);
     this.last = now;
@@ -281,16 +398,21 @@ export class Host implements AfterViewInit, OnDestroy {
     this.renderer.render(this.sim, this.owners, dt);
     if (this.state()?.phase === 'playing') {
       this.clock.set(this.format(this.sim.time));
-      this.faceplants.set(this.sim.faceplants);
-      this.progress.set(this.sim.progress);
+      this.faceplants.set(this.sim.creatures.reduce((n, c) => n + c.faceplants, 0));
+      this.progress.set(this.sim.creatures.map((c) => this.sim.progress(c)));
+      this.scores.set([...this.sim.scores]);
     }
     this.frame = requestAnimationFrame(this.loop);
   };
 
-  private beginRun(round: number) {
+  private beginRun(round: number, teams: number) {
     this.round = round;
-    this.sim.reset();
-    this.sim.setOwned(new Set(Object.keys(this.owners) as PartId[]));
+    // The room decides co-op or versus; make sure the level suits it.
+    const style: Playstyle = teams > 1 ? 'versus' : 'coop';
+    if (style !== this.playstyle()) this.playstyle.set(style);
+    if (!this.levelChoices().includes(this.level())) this.level.set(this.levelChoices()[0]);
+    this.sim.load(this.level(), this.simMode());
+    this.applyOwners();
     this.sim.frozen = true;
     this.renderer.snapCamera(this.sim);
     this.banners.set([]);
@@ -309,24 +431,28 @@ export class Host implements AfterViewInit, OnDestroy {
 
   private onSimEvent(e: SimEvent) {
     const playing = this.state()?.phase === 'playing';
+    const versus = this.sim.teams > 1;
+    const teamName = (t: number) => `${TEAM_INFO[t].name}`;
     switch (e.type) {
       case 'step':
-        this.buzz(e.part, 'step');
+        this.buzz(e.team, e.part, 'step');
         break;
       case 'grab':
-        this.buzz(e.part, 'grab');
+        this.buzz(e.team, e.part, 'grab');
+        if (e.what === 'creature' || e.what === 'head' || e.what === 'hand' || e.what === 'foot')
+          this.banner(`${teamName(e.team)} grabbed ${teamName(1 - e.team)}!`, e.team ? 'blue' : 'red');
         break;
       case 'slip':
-        this.buzz(e.part, 'slip');
+        this.buzz(e.team, e.part, 'slip');
         this.banner('Lost grip!', 'bad');
         break;
       case 'fall':
-        this.buzzAll('fall');
-        if (playing) this.banner(pick(FALL_LINES), 'bad');
+        this.buzzTeam(e.team, 'fall');
+        if (playing) this.banner(versus ? `${teamName(e.team)}: ${pick(FALL_LINES)}` : pick(FALL_LINES), 'bad');
         break;
       case 'checkpoint':
-        this.buzzAll('checkpoint');
-        this.banner(`Checkpoint: ${e.label}`, 'good');
+        this.buzzTeam(e.team, 'checkpoint');
+        this.banner(versus ? `${teamName(e.team)} reached ${e.label}` : `Checkpoint: ${e.label}`, 'good');
         break;
       case 'gate':
         this.banner('The gate is open!', 'good');
@@ -334,23 +460,41 @@ export class Host implements AfterViewInit, OnDestroy {
       case 'flag':
         this.banner('🚩 Grabbed the flag!', 'good');
         break;
-      case 'finish':
-        if (!playing) break;
-        this.buzzAll('finish');
-        this.hub.hostFinish(this.sim.time, this.sim.faceplants, this.sim.grabbedFlag).catch(() => undefined);
+      case 'egg-break':
+        this.banner('🍳 Splat! A new egg is coming…', 'bad');
         break;
+      case 'egg-reset':
+        this.banner('🥚 Egg back on its stand', 'info');
+        break;
+      case 'point':
+        this.buzzTeam(e.team, 'point');
+        this.banner(`Point to ${teamName(e.team)}! ${e.scores[0]}–${e.scores[1]}`, e.team ? 'blue' : 'red');
+        break;
+      case 'finish': {
+        if (!playing) break;
+        for (const c of this.sim.creatures) this.buzzTeam(c.team, 'finish');
+        const fp = this.sim.creatures.reduce((n, c) => n + c.faceplants, 0);
+        this.hub
+          .hostFinish(this.level().name, this.sim.time, fp, this.sim.grabbedFlag, e.winner)
+          .catch(() => undefined);
+        break;
+      }
     }
   }
 
-  private buzz(part: PartId, kind: HapticKind) {
-    const owner = this.owners[part];
-    if (owner && this.state()?.phase === 'playing') this.hub.hostHaptic(owner.id, kind);
+  private buzz(team: number, part: PartId, kind: HapticKind) {
+    if (this.state()?.phase !== 'playing') return;
+    const id = this.idOf(team, part);
+    if (id) this.hub.hostHaptic(id, kind);
   }
 
-  private buzzAll(kind: HapticKind) {
+  private buzzTeam(team: number, kind: HapticKind) {
     if (this.state()?.phase !== 'playing') return;
-    const ids = new Set(Object.values(this.owners).map((o) => o!.id));
-    ids.forEach((id) => this.hub.hostHaptic(id, kind));
+    for (const [id, t] of this.ownerIds) if (t === team) this.hub.hostHaptic(id, kind);
+  }
+
+  private idOf(team: number, part: PartId) {
+    return this.state()?.players.find((p) => p.team === team && p.parts.includes(part))?.id;
   }
 
   private banner(text: string, tone: Banner['tone']) {
@@ -377,17 +521,34 @@ export class Host implements AfterViewInit, OnDestroy {
     }
     const url = `${origin}/play/${code}`;
     this.joinHost.set(url.replace(/^https?:\/\//, ''));
-    this.qr.set(await QRCode.toDataURL(url, { margin: 1, width: 440, color: { dark: '#14213d', light: '#ffffff' } }));
+    this.qr.set(await QRCode.toDataURL(url, { margin: 1, width: 400, color: { dark: '#14213d', light: '#ffffff' } }));
+  }
+}
+
+/** Co-op levels play co-op; in versus a level is a race, unless it is an arena. */
+function modeFor(level: Level, style: Playstyle): Mode {
+  if (style === 'coop') return 'coop';
+  return level.modes.includes('sumo') ? 'sumo' : 'race';
+}
+
+function read(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function save(key: string, value: string) {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // Private mode: the choice just isn't remembered.
   }
 }
 
 function readBalance(): BalanceLevel {
-  let saved: string | null = null;
-  try {
-    saved = localStorage.getItem(BALANCE_KEY);
-  } catch {
-    // Ignore.
-  }
+  const saved = read(BALANCE_KEY);
   const level = saved && saved in BALANCE ? (saved as BalanceLevel) : 'normal';
   setBalance(level);
   return level;

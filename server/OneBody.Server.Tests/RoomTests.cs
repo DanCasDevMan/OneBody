@@ -6,13 +6,15 @@ public class RoomTests
 {
     private static Room NewRoom() => new("ABCD", "host-token", TimeProvider.System);
 
+    private static RunResult Coop(string level, double time) => new(level, time, 0, false, -1);
+
     [Theory]
     [InlineData(1)]
     [InlineData(2)]
     [InlineData(3)]
     [InlineData(4)]
     [InlineData(5)]
-    public void Split_gives_every_leg_to_someone_and_no_part_twice(int controllers)
+    public void Split_gives_every_limb_to_someone_and_no_part_twice(int controllers)
     {
         var split = Parts.Split(controllers);
         var all = split.SelectMany(p => p).ToList();
@@ -21,6 +23,8 @@ public class RoomTests
         Assert.Equal(all.Count, all.Distinct().Count());
         Assert.Contains(Parts.LeftLeg, all);
         Assert.Contains(Parts.RightLeg, all);
+        Assert.Contains(Parts.LeftArm, all);
+        Assert.Contains(Parts.RightArm, all);
     }
 
     [Fact]
@@ -32,9 +36,55 @@ public class RoomTests
         room.Start();
 
         Assert.Equal(Phase.Playing, room.Phase);
+        Assert.Equal(1, room.Teams);
         Assert.Equal(5, room.Players.Count(p => p.Parts.Length > 0));
         Assert.Equal(2, room.Players.Count(p => p.Parts.Length == 0));
         Assert.Equal(5, room.Players.SelectMany(p => p.Parts).Distinct().Count());
+        Assert.All(room.Players, p => Assert.Equal(0, p.Team));
+    }
+
+    [Fact]
+    public void Versus_splits_players_into_two_full_creatures()
+    {
+        var room = NewRoom();
+        for (var i = 0; i < 5; i++) room.Join($"P{i}", $"c{i}");
+
+        room.Start(teams: 2);
+
+        Assert.Equal(2, room.Teams);
+        var red = room.Players.Where(p => p.Team == 0).ToList();
+        var blue = room.Players.Where(p => p.Team == 1).ToList();
+        Assert.Equal(3, red.Count);
+        Assert.Equal(2, blue.Count);
+        foreach (var team in new[] { red, blue })
+        {
+            var parts = team.SelectMany(p => p.Parts).ToList();
+            Assert.Equal(parts.Count, parts.Distinct().Count());
+            Assert.Contains(Parts.LeftArm, parts);
+            Assert.Contains(Parts.RightLeg, parts);
+        }
+    }
+
+    [Fact]
+    public void Versus_benches_players_beyond_five_per_team()
+    {
+        var room = NewRoom();
+        for (var i = 0; i < 12; i++) room.Join($"P{i}", $"c{i}");
+
+        room.Start(teams: 2);
+
+        Assert.Equal(10, room.Players.Count(p => p.Parts.Length > 0));
+        Assert.Equal(5, room.Players.Count(p => p.Team == 0 && p.Parts.Length > 0));
+        Assert.Equal(5, room.Players.Count(p => p.Team == 1 && p.Parts.Length > 0));
+    }
+
+    [Fact]
+    public void Versus_needs_two_phones()
+    {
+        var room = NewRoom();
+        room.Join("Ann", "c1");
+        Assert.Throws<GameRuleException>(() => room.Start(teams: 2));
+        Assert.Throws<GameRuleException>(() => room.Start(teams: 3));
     }
 
     [Fact]
@@ -48,7 +98,7 @@ public class RoomTests
         room.Start();
 
         Assert.Empty(bob.Parts);
-        Assert.Equal([Parts.LeftLeg, Parts.RightLeg], room.Players[0].Parts);
+        Assert.Equal([Parts.LeftLeg, Parts.RightLeg, Parts.LeftArm, Parts.RightArm], room.Players[0].Parts);
     }
 
     [Fact]
@@ -77,28 +127,36 @@ public class RoomTests
 
         room.Start();
         Assert.Equal(Parts.LeftLeg, room.PartFor(ann, 0));
-        Assert.Equal(Parts.RightLeg, room.PartFor(ann, 1));
-        Assert.Null(room.PartFor(ann, 2));
+        Assert.Equal(Parts.RightArm, room.PartFor(ann, 3));
+        Assert.Null(room.PartFor(ann, 4));
 
-        room.Finish(new RunResult(42, 1, false));
+        room.Finish(Coop("First Steps", 42));
         Assert.Null(room.PartFor(ann, 0));
     }
 
     [Fact]
-    public void Best_result_keeps_the_fastest_run()
+    public void Bests_keep_the_fastest_coop_run_per_level()
     {
         var room = NewRoom();
         room.Join("Ann", "c1");
+        room.Join("Bob", "c2");
 
-        room.Start();
-        room.Finish(new RunResult(60, 3, false));
-        room.Start();
-        room.Finish(new RunResult(45, 0, true));
-        room.Start();
-        room.Finish(new RunResult(80, 9, false));
+        void Run(RunResult r, int teams = 1)
+        {
+            room.Start(teams);
+            room.Finish(r);
+        }
 
-        Assert.Equal(45, room.BestResult!.TimeSeconds);
-        Assert.Equal(80, room.LastResult!.TimeSeconds);
+        Run(Coop("First Steps", 60));
+        Run(Coop("First Steps", 45));
+        Run(Coop("Monkey Bars", 80));
+        Run(Coop("First Steps", 70));
+        Run(new RunResult("First Steps", 10, 0, false, Winner: 1), teams: 2);
+
+        Assert.Equal(2, room.Bests.Count);
+        Assert.Equal(45, room.Bests.Single(b => b.Level == "First Steps").TimeSeconds);
+        Assert.Equal(80, room.Bests.Single(b => b.Level == "Monkey Bars").TimeSeconds);
+        Assert.Equal(1, room.LastResult!.Winner);
     }
 
     [Fact]

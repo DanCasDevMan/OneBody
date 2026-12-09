@@ -1,18 +1,7 @@
-import {
-  Body,
-  Box,
-  Chain,
-  Circle,
-  Contact,
-  Fixture,
-  RevoluteJoint,
-  Vec2,
-  WeldJoint,
-  World,
-} from 'planck';
-import { LIMB, LIMITS, NEUTRAL_PAD, padToAngles, MAX_LEAN } from '../game/ik';
+import { Body, Box, Chain, Circle, Contact, Fixture, Joint, RevoluteJoint, Vec2, World } from 'planck';
+import { LIMB, LIMITS, MAX_LEAN, NEUTRAL_PAD, padToAngles } from '../game/ik';
 import { PartId } from '../game/models';
-import { CHECKPOINTS, CRATE, FINISH_X, FLAG, GATE, LEVER, PIT_Y, TERRAIN, groundY } from './level';
+import { Level, Mode, barPositions, groundY } from './level';
 
 /** Tuning. The whole feel of the game lives in these numbers. */
 export const TUNING = {
@@ -20,7 +9,7 @@ export const TUNING = {
   legTorque: 140,
   legGain: 14,
   legMaxSpeed: 9,
-  armTorque: 45,
+  armTorque: 60,
   armGain: 12,
   armMaxSpeed: 10,
   /** How hard parts nobody controls hold their resting pose. */
@@ -31,8 +20,13 @@ export const TUNING = {
   stabilizerMax: 26,
   fallAngle: 1.2,
   respawnAfter: 2.4,
-  gripBreakForce: 650,
+  /** Hands catch anything within this distance of the fist, not just what they touch. */
+  grabRadius: 0.28,
+  gripBreakForce: 900,
   gripCooldown: 0.4,
+  eggBreakSpeed: 3.4,
+  eggRestTime: 2.5,
+  sumoPause: 1.6,
 };
 
 /** How much the body helps itself stay upright. Picked in the lobby. */
@@ -49,20 +43,39 @@ export function setBalance(level: BalanceLevel) {
 }
 
 export type SimEvent =
-  | { type: 'step'; part: PartId }
-  | { type: 'grab'; part: PartId; what: string }
-  | { type: 'slip'; part: PartId }
-  | { type: 'fall' }
-  | { type: 'respawn' }
-  | { type: 'checkpoint'; label: string }
+  | { type: 'step'; team: number; part: PartId }
+  | { type: 'grab'; team: number; part: PartId; what: Kind }
+  | { type: 'slip'; team: number; part: PartId }
+  | { type: 'fall'; team: number }
+  | { type: 'respawn'; team: number }
+  | { type: 'checkpoint'; team: number; label: string }
   | { type: 'gate' }
-  | { type: 'flag' }
-  | { type: 'finish' };
+  | { type: 'flag'; team: number }
+  | { type: 'egg-break' }
+  | { type: 'egg-reset' }
+  | { type: 'point'; team: number; scores: number[] }
+  | { type: 'finish'; winner: number };
 
-type Kind = 'ground' | 'crate' | 'lever' | 'flag' | 'gate' | 'foot' | 'hand' | 'head' | 'creature';
+export type Kind =
+  | 'ground'
+  | 'crate'
+  | 'lever'
+  | 'flag'
+  | 'gate'
+  | 'bar'
+  | 'egg'
+  | 'pedestal'
+  | 'basket'
+  | 'foot'
+  | 'hand'
+  | 'grab'
+  | 'head'
+  | 'creature';
+
 interface Tag {
   kind: Kind;
   part?: PartId;
+  team?: number;
 }
 
 interface PadInput {
@@ -76,7 +89,7 @@ interface PadInput {
 type LegId = 'leftLeg' | 'rightLeg';
 type ArmId = 'leftArm' | 'rightArm';
 
-interface Leg {
+export interface Leg {
   thigh: Body;
   shin: Body;
   hip: RevoluteJoint;
@@ -85,19 +98,33 @@ interface Leg {
   lastStep: number;
 }
 
-interface Arm {
+export interface Arm {
   upper: Body;
   fore: Body;
   shoulder: RevoluteJoint;
   elbow: RevoluteJoint;
+  /** What the grab zone around the fist overlaps right now. */
   touching: Map<Fixture, number>;
-  weld: WeldJoint | null;
-  weldKind: string | null;
+  grip: Joint | null;
+  gripKind: Kind | null;
   cooldown: number;
 }
 
+interface LeverState {
+  body: Body;
+  joint: RevoluteJoint;
+  gate: Body;
+  open: boolean;
+  gateHeight: number;
+}
+
 const DT = 1 / 60;
-const GROUP = -1; // creature parts never collide with each other
+
+// Collision categories. Creatures pass through items (the egg) but their hands can grab them.
+const CAT_WORLD = 0x1;
+const CAT_BODY = 0x2;
+const CAT_GRAB = 0x4;
+const CAT_ITEM = 0x8;
 
 // Body layout, relative to the creature's spawn point on the ground.
 const FOOT_H = 0.08;
@@ -110,71 +137,125 @@ const HEAD_LOCAL = TORSO_HH + HEAD_R - 0.04;
 const HIP_Y = FOOT_H + LIMB.shin + LIMB.thigh + 0.01;
 const TORSO_Y = HIP_Y - HIP_LOCAL;
 const SHOULDER_Y = TORSO_Y + SHOULDER_LOCAL;
+const EGG_R = 0.16;
+
+/** One creature: a torso, two legs, two arms, and the team whose phones drive it. */
+export class Creature {
+  torso!: Body;
+  legs!: Record<LegId, Leg>;
+  arms!: Record<ArmId, Arm>;
+  inputs: Record<PartId, PadInput> = freshInputs();
+  checkpoint = 0;
+  faceplants = 0;
+  fallen = false;
+  fallenFor = 0;
+  headContacts = 0;
+  spawnLayout: { body: Body; dx: number; dy: number }[] = [];
+
+  /** dir is +1 facing right, -1 facing left (the second sumo wrestler). */
+  constructor(
+    readonly team: number,
+    readonly dir: 1 | -1,
+  ) {}
+
+  get group() {
+    return -(this.team + 1);
+  }
+
+  get x() {
+    return this.torso.getPosition().x;
+  }
+}
 
 /**
- * The world: the course, the creature and its five controllable parts. Runs on the shared screen.
+ * The world: a level and one creature per team. Runs on the shared screen.
  * Phones only say where they want each limb; the motors here try to get it there.
  */
 export class Sim {
   world!: World;
-  torso!: Body;
-  legs!: Record<LegId, Leg>;
-  arms!: Record<ArmId, Arm>;
-  crate!: Body;
-  lever!: Body;
-  leverJoint!: RevoluteJoint;
-  gate!: Body;
-  flag!: Body;
+  creatures: Creature[] = [];
+  crates: { body: Body; size: number }[] = [];
+  levers: LeverState[] = [];
+  bars: Body[] = [];
+  flag: Body | null = null;
+  egg: Body | null = null;
 
-  inputs: Record<PartId, PadInput> = freshInputs();
   frozen = false;
   time = 0;
-  faceplants = 0;
-  grabbedFlag = false;
   finished = false;
-  gateOpen = false;
-  checkpoint = 0;
-  fallen = false;
-  fallenFor = 0;
-  headContacts = 0;
+  winner = -1;
+  grabbedFlag = false;
+  scores = [0, 0];
+  eggDelivered = false;
 
   onEvent: (e: SimEvent) => void = () => undefined;
 
-  private spawnLayout: { body: Body; dx: number; dy: number }[] = [];
   private accumulator = 0;
+  private eggBroken = false;
+  private eggRespawnIn = 0;
+  private eggGroundContacts = 0;
+  private eggRestFor = 0;
+  private sumoPauseFor = 0;
 
-  constructor() {
+  constructor(
+    public level: Level,
+    public mode: Mode = 'coop',
+  ) {
     this.reset();
   }
 
-  /** A whole new run: fresh world, creature at the start, clock at zero. */
+  get teams() {
+    return this.mode === 'coop' ? 1 : 2;
+  }
+
+  /** Switch level or mode; takes effect immediately with a fresh world. */
+  load(level: Level, mode: Mode) {
+    this.level = level;
+    this.mode = mode;
+    this.reset();
+  }
+
+  /** A whole new run: fresh world, creatures at the start, clock at zero. */
   reset() {
+    const keepInputs = this.creatures.map((c) => c.inputs);
     this.world = new World({ gravity: Vec2(0, TUNING.gravity) });
     this.time = 0;
-    this.faceplants = 0;
-    this.grabbedFlag = false;
     this.finished = false;
-    this.gateOpen = false;
-    this.checkpoint = 0;
-    this.fallen = false;
-    this.fallenFor = 0;
-    this.headContacts = 0;
+    this.winner = -1;
+    this.grabbedFlag = false;
+    this.scores = [0, 0];
+    this.eggDelivered = false;
+    this.eggBroken = false;
+    this.eggRespawnIn = 0;
+    this.eggGroundContacts = 0;
+    this.eggRestFor = 0;
+    this.sumoPauseFor = 0;
     this.accumulator = 0;
-    this.buildCourse();
-    this.buildCreature(CHECKPOINTS[0].x);
+    this.buildLevel();
+    this.creatures = [];
+    for (let team = 0; team < this.teams; team++) {
+      const dir = this.mode === 'sumo' && team === 1 ? -1 : 1;
+      const c = new Creature(team, dir);
+      if (keepInputs[team]) c.inputs = keepInputs[team];
+      this.buildCreature(c, this.spawnX(c));
+      this.creatures.push(c);
+    }
     this.world.on('begin-contact', (c) => this.contact(c, +1));
     this.world.on('end-contact', (c) => this.contact(c, -1));
   }
 
-  setInput(part: PartId, x: number, y: number, grip: boolean) {
-    this.inputs[part] = { x, y, grip, owned: true };
+  setInput(team: number, part: PartId, x: number, y: number, grip: boolean) {
+    const c = this.creatures[team];
+    if (c) c.inputs[part] = { x, y, grip, owned: true };
   }
 
-  /** Which parts have a player. The rest relax into their resting pose. */
-  setOwned(parts: Set<PartId>) {
-    for (const part of Object.keys(this.inputs) as PartId[]) {
-      if (!parts.has(part)) this.inputs[part] = { ...NEUTRAL_PAD, grip: false, owned: false };
-      else this.inputs[part].owned = true;
+  /** Which parts of a creature have a player. The rest relax into their resting pose. */
+  setOwned(team: number, parts: Set<PartId>) {
+    const c = this.creatures[team];
+    if (!c) return;
+    for (const part of Object.keys(c.inputs) as PartId[]) {
+      if (!parts.has(part)) c.inputs[part] = { ...restFor(part), grip: false, owned: false };
+      else c.inputs[part].owned = true;
     }
   }
 
@@ -187,298 +268,491 @@ export class Sim {
     }
   }
 
-  get progress(): number {
-    return Math.min(1, Math.max(0, this.torso.getPosition().x / FINISH_X));
+  progress(c: Creature): number {
+    const end = this.level.finishX ?? this.level.egg?.basketX;
+    if (!end) return 0;
+    return Math.min(1, Math.max(0, c.x / end));
   }
 
   // ---- One physics step ----
 
   private step() {
-    if (!this.frozen) {
-      this.driveLegs();
-      this.driveArms();
-      this.balance();
-      this.driveLever();
-    } else {
-      // Countdown: hold the pose, but let nothing move.
-      for (const b of this.spawnLayout) {
-        b.body.setLinearVelocity(Vec2(0, 0));
-        b.body.setAngularVelocity(0);
-      }
+    if (this.frozen) {
+      for (const c of this.creatures)
+        for (const b of c.spawnLayout) {
+          b.body.setLinearVelocity(Vec2(0, 0));
+          b.body.setAngularVelocity(0);
+        }
+      this.world.step(DT, 8, 3);
+      return;
     }
+
+    for (const c of this.creatures) {
+      this.driveLegs(c);
+      this.driveArms(c);
+      this.balance(c);
+    }
+    this.driveLevers();
 
     this.world.step(DT, 8, 3);
 
-    if (this.frozen) return;
-    this.time += this.finished ? 0 : DT;
-    this.checkGrips();
-    this.moveGate();
-    this.checkFall();
-    this.checkProgress();
+    if (!this.finished) this.time += DT;
+    for (const c of this.creatures) this.checkGrips(c);
+    this.moveGates();
+    this.updateEgg();
+    if (this.mode === 'sumo') this.updateSumo();
+    else for (const c of this.creatures) this.checkFall(c);
+    if (this.mode !== 'sumo') for (const c of this.creatures) this.checkProgress(c);
   }
 
-  private driveLegs() {
+  private driveLegs(c: Creature) {
     for (const id of ['leftLeg', 'rightLeg'] as LegId[]) {
-      const leg = this.legs[id];
-      const input = this.inputs[id];
+      const leg = c.legs[id];
+      const input = c.inputs[id];
       const target = padToAngles(id, input.x, input.y);
       const scale = input.owned ? 1 : TUNING.idleTorqueScale;
-      drive(leg.hip, target.root, TUNING.legGain, TUNING.legMaxSpeed, TUNING.legTorque * scale);
-      drive(leg.knee, target.bend, TUNING.legGain, TUNING.legMaxSpeed, TUNING.legTorque * scale);
+      drive(leg.hip, target.root * c.dir, TUNING.legGain, TUNING.legMaxSpeed, TUNING.legTorque * scale);
+      drive(leg.knee, target.bend * c.dir, TUNING.legGain, TUNING.legMaxSpeed, TUNING.legTorque * scale);
     }
   }
 
-  private driveArms() {
+  private driveArms(c: Creature) {
     for (const id of ['leftArm', 'rightArm'] as ArmId[]) {
-      const arm = this.arms[id];
-      const input = this.inputs[id];
+      const arm = c.arms[id];
+      const input = c.inputs[id];
       const target = padToAngles(id, input.x, input.y);
       // Resting arms dangle slightly forward rather than straight down.
       const root = input.owned ? target.root : 0.25;
       const bend = input.owned ? target.bend : 0.3;
       const scale = input.owned ? 1 : TUNING.idleTorqueScale;
-      drive(arm.shoulder, root, TUNING.armGain, TUNING.armMaxSpeed, TUNING.armTorque * scale);
-      drive(arm.elbow, bend, TUNING.armGain, TUNING.armMaxSpeed, TUNING.armTorque * scale);
+      drive(arm.shoulder, root * c.dir, TUNING.armGain, TUNING.armMaxSpeed, TUNING.armTorque * scale);
+      drive(arm.elbow, bend * c.dir, TUNING.armGain, TUNING.armMaxSpeed, TUNING.armTorque * scale);
       arm.cooldown = Math.max(0, arm.cooldown - DT);
 
-      if (input.grip && !arm.weld && arm.cooldown === 0) this.tryGrab(id, arm);
-      if (!input.grip && arm.weld) this.release(arm);
+      if (input.grip && !arm.grip && arm.cooldown === 0) this.tryGrab(c, id, arm);
+      if (!input.grip && arm.grip) this.release(arm);
     }
   }
 
   /** The torso wants to stay upright (or at the core player's lean), with limited strength. */
-  private balance() {
-    const core = this.inputs.core;
-    const lean = core.owned ? -core.x * MAX_LEAN : 0;
-    const angle = normalize(this.torso.getAngle());
-    let torque =
-      TUNING.stabilizerGain * (lean - angle) - TUNING.stabilizerDamping * this.torso.getAngularVelocity();
+  private balance(c: Creature) {
+    const core = c.inputs.core;
+    const lean = core.owned ? -core.x * MAX_LEAN * c.dir : 0;
+    const angle = normalize(c.torso.getAngle());
+    let torque = TUNING.stabilizerGain * (lean - angle) - TUNING.stabilizerDamping * c.torso.getAngularVelocity();
     torque = Math.max(-TUNING.stabilizerMax, Math.min(TUNING.stabilizerMax, torque));
     // Once properly over, balance mostly gives up: getting up again is the players' job.
     if (Math.abs(angle) > TUNING.fallAngle) torque *= 0.25;
-    this.torso.applyTorque(torque, true);
+    // Hanging from something: let the body swing freely instead of fighting the grip.
+    if (this.isHanging(c)) torque *= 0.3;
+    c.torso.applyTorque(torque, true);
   }
 
-  /** The lever springs back up unless someone holds it down. */
-  private driveLever() {
-    this.leverJoint.setMotorSpeed(-this.leverJoint.getJointAngle() * 3);
-    // Pulled down either way counts: the players are struggling enough already.
-    if (!this.gateOpen && Math.abs(this.leverJoint.getJointAngle()) > 0.85) {
-      this.gateOpen = true;
-      this.onEvent({ type: 'gate' });
-    }
-  }
-
-  private moveGate() {
-    const y = this.gate.getPosition().y;
-    this.gate.setLinearVelocity(Vec2(0, this.gateOpen && y < GATE.height + 0.2 ? 2.2 : 0));
-  }
-
-  private tryGrab(id: ArmId, arm: Arm) {
-    let target: Fixture | null = null;
-    for (const [fixture, count] of arm.touching) {
-      if (count <= 0) continue;
-      const kind = tagOf(fixture).kind;
-      // The lever and the flag beat the floor when the hand touches both.
-      if (!target || kind === 'lever' || kind === 'flag') target = fixture;
-    }
-    if (!target) return;
-    const kind = tagOf(target).kind;
-    const hand = arm.fore.getWorldPoint(Vec2(0, -LIMB.forearm));
-    const weld = this.world.createJoint(
-      new WeldJoint({ frequencyHz: 0, dampingRatio: 0 }, arm.fore, target.getBody(), hand),
-    );
-    arm.weld = weld;
-    arm.weldKind = kind;
-    this.onEvent({ type: 'grab', part: id, what: kind });
-    if (kind === 'flag' && !this.grabbedFlag) {
-      this.grabbedFlag = true;
-      this.onEvent({ type: 'flag' });
-    }
-  }
-
-  private release(arm: Arm) {
-    if (arm.weld) this.world.destroyJoint(arm.weld);
-    arm.weld = null;
-    arm.weldKind = null;
-  }
-
-  /** A grip that has to hold far too much lets go, rather than flinging the creature about. */
-  private checkGrips() {
-    for (const id of ['leftArm', 'rightArm'] as ArmId[]) {
-      const arm = this.arms[id];
-      if (!arm.weld) continue;
-      if (arm.weld.getReactionForce(1 / DT).length() > TUNING.gripBreakForce) {
-        this.release(arm);
-        arm.cooldown = TUNING.gripCooldown;
-        this.onEvent({ type: 'slip', part: id });
+  /** Levers spring back up unless someone holds them down. */
+  private driveLevers() {
+    for (const l of this.levers) {
+      l.joint.setMotorSpeed(-l.joint.getJointAngle() * 3);
+      // Pulled down either way counts: the players are struggling enough already.
+      if (!l.open && Math.abs(l.joint.getJointAngle()) > 0.85) {
+        l.open = true;
+        this.onEvent({ type: 'gate' });
       }
     }
   }
 
-  private checkFall() {
-    const angle = normalize(this.torso.getAngle());
-    const inPit = this.torso.getPosition().y < PIT_Y;
-    const down = inPit || Math.abs(angle) > TUNING.fallAngle || this.headContacts > 0;
-    if (down && !this.fallen) {
-      this.faceplants++;
-      this.onEvent({ type: 'fall' });
-    }
-    this.fallen = down;
-    this.fallenFor = down ? this.fallenFor + DT : 0;
-    if (this.fallenFor > (inPit ? 1 : TUNING.respawnAfter)) this.respawn();
-  }
-
-  private checkProgress() {
-    const x = this.torso.getPosition().x;
-    const next = CHECKPOINTS[this.checkpoint + 1];
-    if (next && x > next.x && !this.fallen) {
-      this.checkpoint++;
-      this.onEvent({ type: 'checkpoint', label: next.label });
-    }
-    if (!this.finished && x > FINISH_X) {
-      this.finished = true;
-      this.onEvent({ type: 'finish' });
+  private moveGates() {
+    for (const l of this.levers) {
+      const y = l.gate.getPosition().y;
+      l.gate.setLinearVelocity(Vec2(0, l.open && y < l.gateHeight + 0.2 ? 2.2 : 0));
     }
   }
 
-  /** Back on its feet at the last checkpoint. Grips let go; the course stays as it was. */
-  respawn() {
-    for (const arm of Object.values(this.arms)) this.release(arm);
-    const x = CHECKPOINTS[this.checkpoint].x;
-    const y = groundY(x);
-    for (const { body, dx, dy } of this.spawnLayout) {
+  private tryGrab(c: Creature, id: ArmId, arm: Arm) {
+    const hand = arm.fore.getWorldPoint(Vec2(0, -LIMB.forearm));
+    let best: Fixture | null = null;
+    let bestScore = -Infinity;
+    for (const [fixture, count] of arm.touching) {
+      if (count <= 0) continue;
+      const tag = tagOf(fixture);
+      if (tag.kind === 'pedestal' || tag.kind === 'basket') continue;
+      // Handles beat the floor when the fist is near both.
+      const score = GRAB_PRIORITY[tag.kind] ?? 0;
+      if (score > bestScore) {
+        best = fixture;
+        bestScore = score;
+      }
+    }
+    if (!best) return;
+    const kind = tagOf(best).kind;
+    const joint = this.world.createJoint(new RevoluteJoint({ collideConnected: false }, arm.fore, best.getBody(), hand));
+    if (!joint) return;
+    arm.grip = joint;
+    arm.gripKind = kind;
+    this.onEvent({ type: 'grab', team: c.team, part: id, what: kind });
+    if (kind === 'flag' && !this.grabbedFlag) {
+      this.grabbedFlag = true;
+      this.onEvent({ type: 'flag', team: c.team });
+    }
+  }
+
+  private release(arm: Arm) {
+    if (arm.grip) this.world.destroyJoint(arm.grip);
+    arm.grip = null;
+    arm.gripKind = null;
+  }
+
+  /** A grip that has to hold far too much lets go, rather than flinging the creature about. */
+  private checkGrips(c: Creature) {
+    for (const id of ['leftArm', 'rightArm'] as ArmId[]) {
+      const arm = c.arms[id];
+      if (!arm.grip) continue;
+      if (arm.grip.getReactionForce(1 / DT).length() > TUNING.gripBreakForce) {
+        this.release(arm);
+        arm.cooldown = TUNING.gripCooldown;
+        this.onEvent({ type: 'slip', team: c.team, part: id });
+      }
+    }
+  }
+
+  private isHanging(c: Creature) {
+    return Object.values(c.arms).some((a) => a.grip && a.gripKind !== 'egg');
+  }
+
+  private isDown(c: Creature) {
+    // Swinging from a bar tilts the torso a lot; that's climbing, not a faceplant.
+    if (c.headContacts > 0) return true;
+    return !this.isHanging(c) && Math.abs(normalize(c.torso.getAngle())) > TUNING.fallAngle;
+  }
+
+  private checkFall(c: Creature) {
+    const inPit = c.torso.getPosition().y < this.level.pitY;
+    const down = inPit || this.isDown(c);
+    if (down && !c.fallen) {
+      c.faceplants++;
+      this.onEvent({ type: 'fall', team: c.team });
+    }
+    c.fallen = down;
+    c.fallenFor = down ? c.fallenFor + DT : 0;
+    if (c.fallenFor > (inPit ? 1 : TUNING.respawnAfter)) this.respawn(c);
+  }
+
+  private checkProgress(c: Creature) {
+    const next = this.level.checkpoints[c.checkpoint + 1];
+    if (next && c.x > next.x && !c.fallen) {
+      c.checkpoint++;
+      this.onEvent({ type: 'checkpoint', team: c.team, label: next.label });
+    }
+    const finishX = this.level.finishX;
+    if (!this.finished && finishX !== undefined && c.x > finishX) this.finish(this.mode === 'race' ? c.team : -1);
+  }
+
+  /** Sumo: falling off the ring scores for the other team, then both reset. */
+  private updateSumo() {
+    if (this.finished) return;
+    if (this.sumoPauseFor > 0) {
+      this.sumoPauseFor -= DT;
+      if (this.sumoPauseFor <= 0) for (const c of this.creatures) this.respawn(c);
+      return;
+    }
+    for (const c of this.creatures) {
+      if (c.torso.getPosition().y < this.level.pitY) {
+        const other = 1 - c.team;
+        this.scores[other]++;
+        c.faceplants++;
+        this.onEvent({ type: 'point', team: other, scores: [...this.scores] });
+        if (this.scores[other] >= (this.level.arena?.pointsToWin ?? 3)) this.finish(other);
+        else this.sumoPauseFor = TUNING.sumoPause;
+        return;
+      }
+      // A faceplant on the ring just puts you back on your spot.
+      const down = this.isDown(c);
+      if (down && !c.fallen) {
+        c.faceplants++;
+        this.onEvent({ type: 'fall', team: c.team });
+      }
+      c.fallen = down;
+      c.fallenFor = down ? c.fallenFor + DT : 0;
+      if (c.fallenFor > TUNING.respawnAfter) this.respawn(c);
+    }
+  }
+
+  private finish(winner: number) {
+    if (this.finished) return;
+    this.finished = true;
+    this.winner = winner;
+    this.onEvent({ type: 'finish', winner });
+  }
+
+  // ---- The egg ----
+
+  private updateEgg() {
+    const egg = this.egg;
+    const def = this.level.egg;
+    if (!egg || !def || this.eggDelivered) return;
+    if (this.eggRespawnIn > 0) {
+      this.eggRespawnIn -= DT;
+      if (this.eggRespawnIn <= 0) this.placeEgg();
+      return;
+    }
+    const held = this.creatures.some((c) => Object.values(c.arms).some((a) => a.gripKind === 'egg'));
+    this.eggRestFor = !held && this.eggGroundContacts > 0 ? this.eggRestFor + DT : 0;
+    if (this.eggRestFor > TUNING.eggRestTime || egg.getPosition().y < this.level.pitY) {
+      this.onEvent({ type: 'egg-reset' });
+      this.placeEgg();
+    }
+  }
+
+  private breakEgg() {
+    if (this.eggBroken) return;
+    this.eggBroken = true;
+    this.onEvent({ type: 'egg-break' });
+    this.eggRespawnIn = 1.2;
+  }
+
+  /** Puts a fresh egg on the pedestal at the team's latest checkpoint. */
+  private placeEgg() {
+    const def = this.level.egg;
+    if (!def || !this.egg) return;
+    for (const c of this.creatures) for (const arm of Object.values(c.arms)) if (arm.gripKind === 'egg') this.release(arm);
+    const cp = Math.min(this.creatures[0]?.checkpoint ?? 0, def.pedestals.length - 1);
+    const x = def.pedestals[cp];
+    this.egg.setTransform(Vec2(x, groundY(this.level, x) + def.pedestalHeight + EGG_R + 0.01), 0);
+    this.egg.setLinearVelocity(Vec2(0, 0));
+    this.egg.setAngularVelocity(0);
+    this.egg.setAwake(true);
+    this.eggBroken = false;
+    this.eggRestFor = 0;
+    this.eggGroundContacts = 0;
+  }
+
+  get eggIsBroken() {
+    return this.eggBroken;
+  }
+
+  // ---- Spawning ----
+
+  private spawnX(c: Creature) {
+    if (this.mode === 'sumo') return this.level.arena!.spawns[c.team];
+    const x = this.level.checkpoints[c.checkpoint].x;
+    // In a race the second creature starts a step behind, so they don't spawn inside each other.
+    return this.mode === 'race' && c.team === 1 ? x - 1.1 : x;
+  }
+
+  /** Back on its feet at its last checkpoint (or its spot in the ring). Grips let go. */
+  respawn(c: Creature) {
+    for (const arm of Object.values(c.arms)) this.release(arm);
+    // Anyone holding this creature lets go too, or it would be dragged back with them.
+    for (const other of this.creatures)
+      for (const arm of Object.values(other.arms))
+        if (arm.grip && c.spawnLayout.some((s) => s.body === arm.grip!.getBodyB())) this.release(arm);
+    const x = this.spawnX(c);
+    const y = groundY(this.level, x) + 0.01;
+    for (const { body, dx, dy } of c.spawnLayout) {
       body.setTransform(Vec2(x + dx, y + dy), 0);
       body.setLinearVelocity(Vec2(0, 0));
       body.setAngularVelocity(0);
       body.setAwake(true);
     }
-    this.fallen = false;
-    this.fallenFor = 0;
-    this.headContacts = 0;
-    for (const leg of Object.values(this.legs)) leg.footContacts = 0;
-    for (const arm of Object.values(this.arms)) arm.touching.clear();
-    this.onEvent({ type: 'respawn' });
+    c.fallen = false;
+    c.fallenFor = 0;
+    c.headContacts = 0;
+    for (const leg of Object.values(c.legs)) leg.footContacts = 0;
+    for (const arm of Object.values(c.arms)) arm.touching.clear();
+    this.onEvent({ type: 'respawn', team: c.team });
   }
 
   // ---- Contacts ----
 
-  private contact(c: Contact, delta: 1 | -1) {
-    const a = c.getFixtureA();
-    const b = c.getFixtureB();
+  private contact(contact: Contact, delta: 1 | -1) {
+    const a = contact.getFixtureA();
+    const b = contact.getFixtureB();
     this.touch(a, b, delta);
     this.touch(b, a, delta);
   }
 
-  /** `mine` is a creature fixture touching `other`, something in the world. */
   private touch(mine: Fixture, other: Fixture, delta: 1 | -1) {
     const tag = tagOf(mine);
     const otherTag = tagOf(other);
-    if (isCreature(otherTag.kind) || !isCreature(tag.kind)) return;
-    const solid = !other.isSensor();
 
-    if (tag.kind === 'foot' && solid) {
-      const leg = this.legs[tag.part as LegId];
+    if (tag.kind === 'egg') return this.eggTouch(otherTag, other, delta);
+    if (!isCreature(tag.kind)) return;
+    const c = this.creatures[tag.team ?? 0];
+    if (!c) return;
+    const worldSolid = !isCreature(otherTag.kind) && !other.isSensor() && otherTag.kind !== 'egg';
+
+    if (tag.kind === 'foot' && !other.isSensor() && otherTag.kind !== 'egg') {
+      const leg = c.legs[tag.part as LegId];
       leg.footContacts = Math.max(0, leg.footContacts + delta);
       if (delta > 0 && leg.footContacts === 1 && this.time - leg.lastStep > 0.15) {
         leg.lastStep = this.time;
-        this.onEvent({ type: 'step', part: tag.part! });
+        this.onEvent({ type: 'step', team: c.team, part: tag.part! });
       }
-    } else if (tag.kind === 'head' && solid) {
-      this.headContacts = Math.max(0, this.headContacts + delta);
-    } else if (tag.kind === 'hand') {
-      const arm = this.arms[tag.part as ArmId];
+    } else if (tag.kind === 'head' && worldSolid) {
+      c.headContacts = Math.max(0, c.headContacts + delta);
+    } else if (tag.kind === 'grab') {
+      const arm = c.arms[tag.part as ArmId];
       const n = (arm.touching.get(other) ?? 0) + delta;
       if (n > 0) arm.touching.set(other, n);
       else arm.touching.delete(other);
     }
   }
 
+  private eggTouch(otherTag: Tag, other: Fixture, delta: 1 | -1) {
+    if (!this.egg || this.eggDelivered) return;
+    if (otherTag.kind === 'basket') {
+      if (delta > 0 && !this.eggBroken) {
+        this.eggDelivered = true;
+        this.finish(-1);
+      }
+      return;
+    }
+    if (other.isSensor() || isCreature(otherTag.kind) || otherTag.kind === 'pedestal') return;
+    this.eggGroundContacts = Math.max(0, this.eggGroundContacts + delta);
+    if (delta > 0 && this.egg.getLinearVelocity().length() > TUNING.eggBreakSpeed) this.breakEgg();
+  }
+
   // ---- Building ----
 
-  private buildCourse() {
-    const ground = this.world.createBody();
+  private buildLevel() {
+    const level = this.level;
+    const world = this.world;
+    const ground = world.createBody();
     ground.createFixture({
-      shape: new Chain(TERRAIN.map(([x, y]) => Vec2(x, y))),
+      shape: new Chain(level.terrain.map(([x, y]) => Vec2(x, y))),
       friction: 0.9,
       userData: { kind: 'ground' } satisfies Tag,
     });
 
-    this.crate = this.world.createDynamicBody({
-      position: Vec2(CRATE.x, groundY(CRATE.x) + CRATE.size / 2),
-    });
-    this.crate.createFixture({
-      shape: new Box(CRATE.size / 2, CRATE.size / 2),
-      density: 0.6,
-      friction: 0.6,
-      userData: { kind: 'crate' } satisfies Tag,
-    });
-
-    // The lever: a stick on a pivot. Sensors, so only hands interact with it.
-    const pivot = Vec2(LEVER.x, LEVER.y);
-    this.lever = this.world.createDynamicBody({ position: pivot });
-    this.lever.createFixture({
-      shape: new Box(0.05, LEVER.length / 2, Vec2(0, LEVER.length / 2)),
-      density: 1,
-      isSensor: true,
-      userData: { kind: 'lever' } satisfies Tag,
-    });
-    this.lever.createFixture({
-      shape: new Circle(Vec2(0, LEVER.length), 0.13),
-      density: 1,
-      isSensor: true,
-      userData: { kind: 'lever' } satisfies Tag,
-    });
-    this.leverJoint = this.world.createJoint(
-      new RevoluteJoint(
-        { enableLimit: true, lowerAngle: -1.5, upperAngle: 1.5, enableMotor: true, maxMotorTorque: 4 },
-        ground,
-        this.lever,
-        pivot,
-      ),
-    )!;
-
-    this.gate = this.world.createKinematicBody({ position: Vec2(GATE.x, 0) });
-    this.gate.createFixture({
-      shape: new Box(GATE.width / 2, GATE.height / 2, Vec2(0, GATE.height / 2)),
-      friction: 0.4,
-      userData: { kind: 'gate' } satisfies Tag,
+    this.crates = (level.crates ?? []).map((cr) => {
+      const body = world.createDynamicBody({ position: Vec2(cr.x, groundY(level, cr.x) + cr.size / 2) });
+      body.createFixture({
+        shape: new Box(cr.size / 2, cr.size / 2),
+        density: 0.6,
+        friction: 0.6,
+        userData: { kind: 'crate' } satisfies Tag,
+      });
+      return { body, size: cr.size };
     });
 
-    this.flag = this.world.createBody({ position: Vec2(FLAG.x, groundY(FLAG.x)) });
-    this.flag.createFixture({
-      shape: new Box(0.06, FLAG.height / 2, Vec2(0, FLAG.height / 2)),
-      isSensor: true,
-      userData: { kind: 'flag' } satisfies Tag,
+    // Levers: a stick on a pivot. Sensors, so only hands interact with them.
+    this.levers = (level.levers ?? []).map((def) => {
+      const pivot = Vec2(def.x, def.y);
+      const body = world.createDynamicBody({ position: pivot });
+      body.createFixture({
+        shape: new Box(0.05, def.length / 2, Vec2(0, def.length / 2)),
+        density: 1,
+        isSensor: true,
+        userData: { kind: 'lever' } satisfies Tag,
+      });
+      body.createFixture({
+        shape: new Circle(Vec2(0, def.length), 0.13),
+        density: 1,
+        isSensor: true,
+        userData: { kind: 'lever' } satisfies Tag,
+      });
+      const joint = world.createJoint(
+        new RevoluteJoint(
+          { enableLimit: true, lowerAngle: -1.5, upperAngle: 1.5, enableMotor: true, maxMotorTorque: 4 },
+          ground,
+          body,
+          pivot,
+        ),
+      )!;
+      const gate = world.createKinematicBody({ position: Vec2(def.gateX, groundY(level, def.gateX)) });
+      gate.createFixture({
+        shape: new Box(0.15, def.gateHeight / 2, Vec2(0, def.gateHeight / 2)),
+        friction: 0.4,
+        userData: { kind: 'gate' } satisfies Tag,
+      });
+      return { body, joint, gate, open: false, gateHeight: def.gateHeight };
     });
+
+    // Monkey bars: thin sensors, so heads pass under them and only hands catch them.
+    this.bars = barPositions(level).map((x) => {
+      const body = world.createBody({ position: Vec2(x, level.bars!.y) });
+      body.createFixture({ shape: new Circle(0.05), isSensor: true, userData: { kind: 'bar' } satisfies Tag });
+      return body;
+    });
+
+    this.flag = null;
+    if (level.flag) {
+      this.flag = world.createBody({ position: Vec2(level.flag.x, groundY(level, level.flag.x)) });
+      this.flag.createFixture({
+        shape: new Box(0.06, level.flag.height / 2, Vec2(0, level.flag.height / 2)),
+        isSensor: true,
+        userData: { kind: 'flag' } satisfies Tag,
+      });
+    }
+
+    this.egg = null;
+    if (level.egg) {
+      const def = level.egg;
+      // Pedestals and the basket only touch the egg, so creatures walk straight past them.
+      const onlyItems = { filterCategoryBits: CAT_WORLD, filterMaskBits: CAT_ITEM };
+      for (const x of def.pedestals) {
+        const p = world.createBody({ position: Vec2(x, groundY(level, x)) });
+        p.createFixture({
+          shape: new Box(0.2, def.pedestalHeight / 2, Vec2(0, def.pedestalHeight / 2)),
+          friction: 0.8,
+          ...onlyItems,
+          userData: { kind: 'pedestal' } satisfies Tag,
+        });
+      }
+      const bx = def.basketX;
+      const basket = world.createBody({ position: Vec2(bx, groundY(level, bx) + def.basketHeight) });
+      for (const shape of [new Box(0.45, 0.04), new Box(0.04, 0.22, Vec2(-0.45, 0.2)), new Box(0.04, 0.22, Vec2(0.45, 0.2))]) {
+        basket.createFixture({ shape, ...onlyItems, userData: { kind: 'pedestal' } satisfies Tag });
+      }
+      basket.createFixture({
+        shape: new Box(0.38, 0.15, Vec2(0, 0.2)),
+        isSensor: true,
+        ...onlyItems,
+        userData: { kind: 'basket' } satisfies Tag,
+      });
+
+      this.egg = world.createDynamicBody({ position: Vec2(0, 0), bullet: true });
+      this.egg.createFixture({
+        shape: new Circle(EGG_R),
+        density: 0.6,
+        friction: 0.8,
+        restitution: 0.1,
+        filterCategoryBits: CAT_ITEM,
+        filterMaskBits: CAT_WORLD | CAT_GRAB,
+        userData: { kind: 'egg' } satisfies Tag,
+      });
+      this.placeEgg();
+    }
   }
 
-  private buildCreature(x: number) {
-    const base = groundY(x) + 0.01;
+  private buildCreature(c: Creature, x: number) {
+    const base = groundY(this.level, x) + 0.01;
     const world = this.world;
-    this.spawnLayout = [];
+    const d = c.dir;
+    c.spawnLayout = [];
     const add = (body: Body) => {
       const p = body.getPosition();
-      this.spawnLayout.push({ body, dx: p.x - x, dy: p.y - base });
+      c.spawnLayout.push({ body, dx: p.x - x, dy: p.y - base });
       return body;
     };
-    const part = (kind: Kind, partId?: PartId): Tag => ({ kind, part: partId });
+    const solid = { filterGroupIndex: c.group, filterCategoryBits: CAT_BODY, filterMaskBits: CAT_WORLD | CAT_BODY | CAT_GRAB };
+    const tag = (kind: Kind, part?: PartId): Tag => ({ kind, part, team: c.team });
+    const limits = ([lo, hi]: readonly [number, number]) =>
+      d === 1 ? { lowerAngle: lo, upperAngle: hi } : { lowerAngle: -hi, upperAngle: -lo };
 
-    this.torso = add(world.createDynamicBody({ position: Vec2(x, base + TORSO_Y), angularDamping: 0.5 }));
-    this.torso.createFixture({
-      shape: new Box(TORSO_HW, TORSO_HH),
-      density: 2,
-      friction: 0.5,
-      filterGroupIndex: GROUP,
-      userData: part('creature'),
-    });
-    this.torso.createFixture({
+    c.torso = add(world.createDynamicBody({ position: Vec2(x, base + TORSO_Y), angularDamping: 0.5 }));
+    c.torso.createFixture({ shape: new Box(TORSO_HW, TORSO_HH), density: 2, friction: 0.5, ...solid, userData: tag('creature') });
+    c.torso.createFixture({
       shape: new Circle(Vec2(0, HEAD_LOCAL), HEAD_R),
       density: 0.8,
       friction: 0.5,
-      filterGroupIndex: GROUP,
-      userData: part('head'),
+      ...solid,
+      userData: tag('head'),
     });
+
+    const joint = (a: Body, b: Body, at: Vec2, lim: readonly [number, number], torque: number) =>
+      world.createJoint(
+        new RevoluteJoint({ enableLimit: true, ...limits(lim), enableMotor: true, maxMotorTorque: torque }, a, b, at),
+      )!;
 
     const makeLeg = (id: LegId): Leg => {
       const hipPos = Vec2(x, base + HIP_Y);
@@ -487,8 +761,8 @@ export class Sim {
         shape: new Box(0.09, LIMB.thigh / 2, Vec2(0, -LIMB.thigh / 2)),
         density: 2,
         friction: 0.5,
-        filterGroupIndex: GROUP,
-        userData: part('creature', id),
+        ...solid,
+        userData: tag('creature', id),
       });
       const kneePos = Vec2(x, base + HIP_Y - LIMB.thigh);
       const shin = add(world.createDynamicBody({ position: kneePos }));
@@ -496,45 +770,24 @@ export class Sim {
         shape: new Box(0.075, LIMB.shin / 2, Vec2(0, -LIMB.shin / 2)),
         density: 2,
         friction: 0.5,
-        filterGroupIndex: GROUP,
-        userData: part('creature', id),
+        ...solid,
+        userData: tag('creature', id),
       });
       shin.createFixture({
-        shape: new Box(0.17, FOOT_H / 2, Vec2(0.07, -LIMB.shin - FOOT_H / 2)),
+        shape: new Box(0.17, FOOT_H / 2, Vec2(0.07 * d, -LIMB.shin - FOOT_H / 2)),
         density: 2,
         friction: 1.6,
-        filterGroupIndex: GROUP,
-        userData: part('foot', id),
+        ...solid,
+        userData: tag('foot', id),
       });
-      const hip = world.createJoint(
-        new RevoluteJoint(
-          {
-            enableLimit: true,
-            lowerAngle: LIMITS.hip[0],
-            upperAngle: LIMITS.hip[1],
-            enableMotor: true,
-            maxMotorTorque: TUNING.legTorque,
-          },
-          this.torso,
-          thigh,
-          hipPos,
-        ),
-      )!;
-      const knee = world.createJoint(
-        new RevoluteJoint(
-          {
-            enableLimit: true,
-            lowerAngle: LIMITS.knee[0],
-            upperAngle: LIMITS.knee[1],
-            enableMotor: true,
-            maxMotorTorque: TUNING.legTorque,
-          },
-          thigh,
-          shin,
-          kneePos,
-        ),
-      )!;
-      return { thigh, shin, hip, knee, footContacts: 0, lastStep: -1 };
+      return {
+        thigh,
+        shin,
+        hip: joint(c.torso, thigh, hipPos, LIMITS.hip, TUNING.legTorque),
+        knee: joint(thigh, shin, kneePos, LIMITS.knee, TUNING.legTorque),
+        footContacts: 0,
+        lastStep: -1,
+      };
     };
 
     const makeArm = (id: ArmId): Arm => {
@@ -543,63 +796,78 @@ export class Sim {
       upper.createFixture({
         shape: new Box(0.07, LIMB.upperArm / 2, Vec2(0, -LIMB.upperArm / 2)),
         density: 1.5,
-        filterGroupIndex: GROUP,
-        userData: part('creature', id),
+        ...solid,
+        userData: tag('creature', id),
       });
       const elbowPos = Vec2(x, base + SHOULDER_Y - LIMB.upperArm);
       const fore = add(world.createDynamicBody({ position: elbowPos }));
       fore.createFixture({
         shape: new Box(0.06, LIMB.forearm / 2, Vec2(0, -LIMB.forearm / 2)),
         density: 1.5,
-        filterGroupIndex: GROUP,
-        userData: part('creature', id),
+        ...solid,
+        userData: tag('creature', id),
       });
       fore.createFixture({
         shape: new Circle(Vec2(0, -LIMB.forearm), 0.1),
         density: 1.5,
         friction: 1.2,
-        filterGroupIndex: GROUP,
-        userData: part('hand', id),
+        ...solid,
+        userData: tag('hand', id),
       });
-      const shoulder = world.createJoint(
-        new RevoluteJoint(
-          {
-            enableLimit: true,
-            lowerAngle: LIMITS.shoulder[0],
-            upperAngle: LIMITS.shoulder[1],
-            enableMotor: true,
-            maxMotorTorque: TUNING.armTorque,
-          },
-          this.torso,
-          upper,
-          shoulderPos,
-        ),
-      )!;
-      const elbow = world.createJoint(
-        new RevoluteJoint(
-          {
-            enableLimit: true,
-            lowerAngle: LIMITS.elbow[0],
-            upperAngle: LIMITS.elbow[1],
-            enableMotor: true,
-            maxMotorTorque: TUNING.armTorque,
-          },
-          upper,
-          fore,
-          elbowPos,
-        ),
-      )!;
-      return { upper, fore, shoulder, elbow, touching: new Map(), weld: null, weldKind: null, cooldown: 0 };
+      // The grab zone: a sensor a bit bigger than the fist. Whatever it overlaps can be gripped.
+      fore.createFixture({
+        shape: new Circle(Vec2(0, -LIMB.forearm), TUNING.grabRadius),
+        isSensor: true,
+        filterGroupIndex: c.group,
+        filterCategoryBits: CAT_GRAB,
+        filterMaskBits: CAT_WORLD | CAT_BODY | CAT_ITEM,
+        userData: tag('grab', id),
+      });
+      return {
+        upper,
+        fore,
+        shoulder: joint(c.torso, upper, shoulderPos, LIMITS.shoulder, TUNING.armTorque),
+        elbow: joint(upper, fore, elbowPos, LIMITS.elbow, TUNING.armTorque),
+        touching: new Map(),
+        grip: null,
+        gripKind: null,
+        cooldown: 0,
+      };
     };
 
-    this.legs = { leftLeg: makeLeg('leftLeg'), rightLeg: makeLeg('rightLeg') };
-    this.arms = { leftArm: makeArm('leftArm'), rightArm: makeArm('rightArm') };
+    c.legs = { leftLeg: makeLeg('leftLeg'), rightLeg: makeLeg('rightLeg') };
+    c.arms = { leftArm: makeArm('leftArm'), rightArm: makeArm('rightArm') };
   }
 }
 
+/** Handles win over the floor when a fist is near both. */
+const GRAB_PRIORITY: Partial<Record<Kind, number>> = {
+  egg: 9,
+  lever: 8,
+  flag: 8,
+  bar: 7,
+  head: 6,
+  creature: 6,
+  foot: 5,
+  hand: 5,
+  crate: 4,
+  gate: 2,
+  ground: 1,
+};
+
+function restFor(part: PartId) {
+  return part === 'core' ? { x: 0, y: 0 } : NEUTRAL_PAD;
+}
+
 function freshInputs(): Record<PartId, PadInput> {
-  const idle = (): PadInput => ({ ...NEUTRAL_PAD, grip: false, owned: false });
-  return { leftLeg: idle(), rightLeg: idle(), leftArm: idle(), rightArm: idle(), core: { x: 0, y: 0, grip: false, owned: false } };
+  const idle = (part: PartId): PadInput => ({ ...restFor(part), grip: false, owned: false });
+  return {
+    leftLeg: idle('leftLeg'),
+    rightLeg: idle('rightLeg'),
+    leftArm: idle('leftArm'),
+    rightArm: idle('rightArm'),
+    core: idle('core'),
+  };
 }
 
 /** Motor speed proportional to the error: a stiff, slightly springy servo. */
@@ -617,4 +885,4 @@ function normalize(angle: number) {
 }
 
 const tagOf = (f: Fixture) => (f.getUserData() as Tag | undefined) ?? { kind: 'ground' as Kind };
-const isCreature = (k: Kind) => k === 'foot' || k === 'hand' || k === 'head' || k === 'creature';
+const isCreature = (k: Kind) => k === 'foot' || k === 'hand' || k === 'head' || k === 'creature' || k === 'grab';

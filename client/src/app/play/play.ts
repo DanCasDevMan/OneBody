@@ -2,7 +2,7 @@ import { Component, OnDestroy, OnInit, computed, effect, inject, input, signal }
 import { FormsModule } from '@angular/forms';
 import { Router } from '@angular/router';
 import { HubService } from '../game/hub.service';
-import { HapticKind, PART_INFO } from '../game/models';
+import { HapticKind, PART_INFO, TEAM_INFO } from '../game/models';
 import { Pad, PadValue } from './pad';
 
 const SEND_EVERY_MS = 40;
@@ -14,6 +14,7 @@ const BUZZ: Record<HapticKind, number | number[]> = {
   fall: 220,
   checkpoint: [40, 60, 40],
   finish: [100, 60, 100, 60, 240],
+  point: [60, 40, 60],
 };
 
 /** A phone: join the room, then control your part of the creature. */
@@ -45,7 +46,15 @@ const BUZZ: Record<HapticKind, number | number[]> = {
       </main>
     } @else if (me(); as me) {
       @if (state()?.phase === 'playing' && me.parts.length) {
-        <main class="controller" [class.two]="me.parts.length > 1" [style.--c]="me.color">
+        <main
+          class="controller"
+          [class.two]="me.parts.length === 2"
+          [class.four]="me.parts.length > 2"
+          [style.--c]="(state()?.teams ?? 1) > 1 ? teams[me.team].color : me.color"
+        >
+          @if ((state()?.teams ?? 1) > 1) {
+            <div class="team" [style.background]="teams[me.team].color">Team {{ teams[me.team].name }}</div>
+          }
           @for (part of me.parts; track part; let i = $index) {
             <app-pad [part]="part" [color]="me.color" (changed)="send(i, $event)" />
           }
@@ -57,16 +66,23 @@ const BUZZ: Record<HapticKind, number | number[]> = {
             @case ('lobby') {
               <h2>You're in!</h2>
               <p class="muted">Watch the big screen. The host starts the game.</p>
-              <p class="muted tip">Tip: turn your phone sideways if you get two limbs.</p>
+              <p class="muted tip">Tip: turn your phone sideways if you get more than one limb.</p>
             }
             @case ('playing') {
               <h2>🪑 On the bench</h2>
-              <p class="muted">Five people control the body at once. You'll swap in next round. Cheer loudly.</p>
+              <p class="muted">Five people control a body at once. You'll swap in next round. Cheer loudly.</p>
             }
             @case ('finished') {
               @if (state()?.lastResult; as r) {
-                <h2>🏁 Finished in {{ r.timeSeconds.toFixed(1) }}s</h2>
-                <p class="muted">{{ r.faceplants }} faceplants. Next round shuffles who controls what.</p>
+                @if (r.winner >= 0) {
+                  <h2 [style.color]="teams[r.winner].color">🏆 Team {{ teams[r.winner].name }} wins!</h2>
+                  @if (me.parts.length) {
+                    <p class="muted">{{ me.team === r.winner ? 'Your team won. Glorious.' : 'Your team lost. Blame the left leg.' }}</p>
+                  }
+                } @else {
+                  <h2>🏁 Finished in {{ r.timeSeconds.toFixed(1) }}s</h2>
+                  <p class="muted">{{ r.level }} · {{ r.faceplants }} faceplants. Next round shuffles who controls what.</p>
+                }
               }
             }
           }
@@ -98,6 +114,7 @@ export class Play implements OnInit, OnDestroy {
   protected readonly name = signal(this.hub.savedName);
   protected readonly codeInput = signal('');
   protected readonly partInfo = PART_INFO;
+  protected readonly teams = TEAM_INFO;
 
   private readonly pending = new Map<number, PadValue>();
   private readonly lastSent = new Map<number, number>();

@@ -20,6 +20,35 @@ h1 { font-size: 2.2rem; }
 
   // Two limbs: side by side when the phone is sideways.
   &.two { @media (orientation: landscape) { flex-direction: row; } }
+
+  // Solo, all four limbs: a 2×2 grid (legs on the bottom row, arms on top).
+  &.four {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    grid-template-rows: 1fr 1fr;
+    gap: .6rem;
+    @media (orientation: landscape) { grid-template-columns: repeat(4, 1fr); grid-template-rows: 1fr; }
+    app-pad:nth-of-type(1) { order: 3; }
+    app-pad:nth-of-type(2) { order: 4; }
+    app-pad:nth-of-type(3) { order: 1; }
+    app-pad:nth-of-type(4) { order: 2; }
+    app-pad { min-height: 0; }
+    .team { grid-column: 1 / -1; justify-self: center; }
+    // Versus adds a team badge: give it its own thin row instead of a pad's row.
+    &:has(.team) {
+      grid-template-rows: auto 1fr 1fr;
+      @media (orientation: landscape) { grid-template-rows: auto 1fr; }
+    }
+  }
+
+  .team {
+    align-self: center;
+    padding: .15rem .9rem;
+    border-radius: 999px;
+    font-weight: 900;
+    color: #14213d;
+    font-size: .9rem;
+  }
 }
 
 .waiting {

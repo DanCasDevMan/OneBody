@@ -83,9 +83,9 @@ export class HubService {
     }
   }
 
-  hostStart = () => this.invoke('HostStart');
-  hostFinish = (time: number, faceplants: number, grabbedFlag: boolean) =>
-    this.invoke('HostFinish', time, faceplants, grabbedFlag);
+  hostStart = (teams: number) => this.invoke('HostStart', teams);
+  hostFinish = (level: string, time: number, faceplants: number, grabbedFlag: boolean, winner: number) =>
+    this.invoke('HostFinish', level, time, faceplants, grabbedFlag, winner);
   hostBackToLobby = () => this.invoke('HostBackToLobby');
   hostKick = (playerId: string) => this.invoke('HostKick', playerId);
 

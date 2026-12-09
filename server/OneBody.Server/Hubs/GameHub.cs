@@ -3,10 +3,11 @@ using OneBody.Server.Game;
 
 namespace OneBody.Server.Hubs;
 
-public sealed record PlayerView(string Id, string Name, string Color, string[] Parts, bool Connected);
+public sealed record PlayerView(string Id, string Name, string Color, string[] Parts, int Team, bool Connected);
 
 public sealed record RoomView(
-    string Code, Phase Phase, int Round, PlayerView[] Players, RunResult? LastResult, RunResult? BestResult, bool HostConnected);
+    string Code, Phase Phase, int Round, int Teams, PlayerView[] Players,
+    RunResult? LastResult, RunResult[] Bests, bool HostConnected);
 
 public sealed record HostResult(string Code, string HostToken);
 
@@ -45,10 +46,15 @@ public sealed class GameHub(RoomRegistry rooms) : Hub
         await Broadcast(room);
     }
 
-    public Task HostStart() => AsHost(room => room.Start());
+    public Task HostStart(int teams) => AsHost(room => room.Start(teams));
 
-    public Task HostFinish(double timeSeconds, int faceplants, bool grabbedFlag) =>
-        AsHost(room => room.Finish(new RunResult(Math.Round(timeSeconds, 2), faceplants, grabbedFlag)));
+    public Task HostFinish(string level, double timeSeconds, int faceplants, bool grabbedFlag, int winner)
+    {
+        var name = (level ?? "").Trim();
+        if (name.Length > 40) name = name[..40];
+        var result = new RunResult(name, Math.Round(timeSeconds, 2), faceplants, grabbedFlag, Math.Clamp(winner, -1, 1));
+        return AsHost(room => room.Finish(result));
+    }
 
     public Task HostBackToLobby() => AsHost(room => room.BackToLobby());
 
@@ -166,9 +172,9 @@ public sealed class GameHub(RoomRegistry rooms) : Hub
         lock (room)
         {
             view = new RoomView(
-                room.Code, room.Phase, room.Round,
-                room.Players.Select(p => new PlayerView(p.Id, p.Name, p.Color, p.Parts, p.Connected)).ToArray(),
-                room.LastResult, room.BestResult, room.HostConnectionId is not null);
+                room.Code, room.Phase, room.Round, room.Teams,
+                room.Players.Select(p => new PlayerView(p.Id, p.Name, p.Color, p.Parts, p.Team, p.Connected)).ToArray(),
+                room.LastResult, room.Bests.ToArray(), room.HostConnectionId is not null);
         }
         return Clients.Group(room.Code).SendAsync("state", view);
     }
